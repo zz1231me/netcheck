@@ -107,6 +107,7 @@ class World:
     os_dns: dict = field(default_factory=dict)        # 이름 → OS 해석기 결과 (hosts 등)
     http_by: dict = field(default_factory=dict)       # (스킴, 호스트) → HttpInfo 값 (URL 변형 시험)
     local_v6: bool = True                             # 로컬 IPv6 경로 존재 여부
+    tls_bare: Optional[dict] = None                   # SNI 없이 접속했을 때의 TLS 결과
 
     # L2·L9 대조군 주소. all_down 이 아니면 항상 연결되도록 한다.
     CONTROL = {"1.1.1.1", "8.8.8.8", "9.9.9.9", "208.67.222.222", "142.250.1.1"}
@@ -156,8 +157,11 @@ def install(w: World) -> None:
         return N.TcpSeries(tries, 0, [], r)
     N.tcp_series = series
 
-    N.tls_probe = lambda host, ip, port, timeout, proxy=None, sni=True: (
-        N.TlsInfo(**(w.tls if w.tls is not None else OKCERT)))
+    def _tls(host, ip, port, timeout, proxy=None, sni=True):
+        if (not sni or host == N.SNI_CONTROL) and w.tls_bare is not None:
+            return N.TlsInfo(**w.tls_bare)
+        return N.TlsInfo(**(w.tls if w.tls is not None else OKCERT))
+    N.tls_probe = _tls
     def _http(host, ip, port, timeout, scheme, proxy=None, max_redirects=5, path="/"):
         spec = w.http_by.get((scheme, host))
         if spec is None:
@@ -212,9 +216,10 @@ def diagnose(w: World, argv: list[str]) -> tuple[int, list, str]:
 # 각 항목: (이름, 가상 네트워크, 인자, 기대 근본 원인 계층, 포함돼야 할 문구, 없어야 할 문구)
 
 BASE = ["-q", "--no-trace", "-r", "1"]
-# L4b(목적지 정보·RPKI)는 -q 에서 생략되므로 별도 인자를 쓴다.
-IDENT = ["--no-trace", "-r", "1"]
-FULL = ["-m", "8", "-r", "1"]
+# 정밀 검사(L4b 목적지 정보·RPKI, L6b, L7 경로)는 기본 모드에서 실패가 있을 때만 수행되므로
+# 정상 대상의 정밀 검사 시험은 -f 를 쓴다.
+IDENT = ["-f", "--no-trace", "--no-ct", "-r", "1"]
+FULL = ["-f", "--no-ct", "-m", "8", "-r", "1"]
 
 CASES: list[tuple] = []
 
@@ -236,7 +241,7 @@ case("싱크홀 — DoH IP 로는 연결됨",
            doh={"blk.example": A("93.184.216.20")},
            tcp={("93.184.216.20", 443): N.TcpResult(N.OPEN, 7)}),
      BASE + ["blk.example"], "L3",
-     ["DNS 만 차단됨", "대상 서버는 정상"])
+     ["싱크홀", "대상 서버 정상, DNS 만 차단"])
 
 case("NXDOMAIN — 존재하지 않는 이름",
      World(sys_dns={"nope.example": A(rcode="NXDOMAIN")},
@@ -312,7 +317,7 @@ case("IPv6 전용 이름 + 로컬 IPv6 있음 — IPv6 로 검사",
 case("시스템 DNS 만 SERVFAIL — 로컬 DNS 문제 (L3)",
      World(sys_dns={"sf.example": A(rcode="SERVFAIL")}, doh={"sf.example": A("93.184.216.58")},
            pub_dns={"sf.example": A("93.184.216.58")}),
-     BASE + ["sf.example"], "L3", ["시스템 DNS 서버만 SERVFAIL"], ["도메인 측"])
+     BASE + ["sf.example"], "L3", ["시스템 DNS 실패(SERVFAIL)", "로컬 DNS 서버 장애"], ["도메인 측"])
 
 case("NXDOMAIN + DoH 차단 + 공용 DNS 응답 — NXDOMAIN 주입 (L3)",
      World(sys_dns={"nx2.example": A(rcode="NXDOMAIN")},
@@ -408,6 +413,34 @@ case("인증서 만료",
                     days_left=-30, not_after="Jan 01 00:00:00 2020 GMT")),
      BASE + ["exp.example"], "L5",
      ["만료"])
+
+def certfail(host, ip, err):
+    return World(sys_dns={host: A(ip)}, doh={host: A(ip)},
+                 tls=dict(ok=False, cert_error=True, error=f"certificate verify failed: {err}"),
+                 tls_bare=dict(OKCERT, verified=False))
+
+
+case("인증서 만료 (검증 단계 실패) — SNI 차단으로 판정하지 않음",
+     certfail("exp2.example", "93.184.216.121", "certificate has expired"),
+     BASE + ["exp2.example"], "L5", ["인증서 문제: 만료됨"], ["SNI", "HTTP"])
+
+case("인증서 이름 불일치 — SNI 차단으로 판정하지 않음",
+     certfail("wh.example", "93.184.216.122", "Hostname mismatch, certificate is not valid for 'wh.example'"),
+     BASE + ["wh.example"], "L5", ["인증서 문제: 이름 불일치"], ["SNI"])
+
+case("자체 서명 인증서 — SNI 차단으로 판정하지 않음",
+     certfail("ss2.example", "93.184.216.123", "self-signed certificate"),
+     BASE + ["ss2.example"], "L5", ["인증서 문제: 자체 서명"], ["SNI"])
+
+case("SNI 기반 차단 — SNI 없이만 성공",
+     World(sys_dns={"sni.example": A("93.184.216.124")}, doh={"sni.example": A("93.184.216.124")},
+           tls=dict(ok=False, error="connection reset by peer"), tls_bare=dict(OKCERT, verified=False)),
+     BASE + ["sni.example"], "L5", ["SNI 기반 차단 의심"], ["인증서 문제", "HTTP"])
+
+case("TLS 핸드셰이크 실패 — HTTP 실패를 중복 보고하지 않음",
+     World(sys_dns={"hs.example": A("93.184.216.125")}, doh={"hs.example": A("93.184.216.125")},
+           tls=dict(ok=False, error="unexpected eof")),
+     BASE + ["hs.example"], "L5", ["TLS 핸드셰이크 실패"], ["SNI", "HTTP"])
 
 case("TLS 가로채기 — CT 이력에 없는 발급자",
      World(sys_dns={"mitm.example": A("93.184.216.130")},
@@ -689,6 +722,35 @@ case("TCP 거리와 경로 거리 일치 — 보고 없음",
      FULL + ["nrm.example"], None, [], ["대신 응답"])
 
 # ── 입력 ──
+case("localhost — 싱크홀로 판정하지 않음",
+     World(tcp={("127.0.0.1", 5999): N.TcpResult(N.REFUSED, 1)}),
+     BASE + ["localhost:5999"], "L4", ["이 기기 자신", "연결 거부"], ["싱크홀", "DNS 차단"])
+
+case("127.0.0.1 포트 닫힘 — L4 연결 거부로 판정",
+     World(tcp={("127.0.0.1", 22): N.TcpResult(N.REFUSED, 1)}),
+     BASE + ["127.0.0.1:22"], "L4", ["연결 거부"], ["싱크홀"])
+
+case("시스템 DNS NOERROR 빈 응답 + DoH NXDOMAIN — 이름 없음 (L3b)",
+     World(sys_dns={"nx3.example": A()}, doh={"nx3.example": A(rcode="NXDOMAIN")}),
+     BASE + ["nx3.example"], "L3b", ["이름 없음"], ["이름 해석 실패("])
+
+case("싱크홀 — 발견 사항 1건으로 통합",
+     World(sys_dns={"sk.example": A("0.0.0.0")}, pub_dns={"sk.example": A("0.0.0.0")},
+           doh={"sk.example": A("93.184.216.126")},
+           tcp={("93.184.216.126", 443): N.TcpResult(N.OPEN, 7)}),
+     BASE + ["sk.example"], "L3", ["싱크홀", "평문 DNS(53) 가로채기"], ["AS-", "조작"])
+
+case("MSS 1380 — 서버 지정값, 경고하지 않음",
+     World(sys_dns={"mss.example": A("93.184.216.127")}, doh={"mss.example": A("93.184.216.127")},
+           mss=1380),
+     IDENT + ["mss.example"], None, ["치명적 실패 없음"], ["MSS"])
+
+case("포트만 차단 — 경로 단절로 설명하지 않음",
+     World(sys_dns={"pb.example": A("93.184.216.128")}, doh={"pb.example": A("93.184.216.128")},
+           tcp={("93.184.216.128", 81): N.TcpResult(N.TIMEOUT, 4000, "no-response"),
+                ("93.184.216.128", 443): N.TcpResult(N.OPEN, 6)}),
+     BASE + ["pb.example:81"], "L4", ["81 번만 차단"], ["경로 단절", "경로 구간"])
+
 case("잘못된 포트 — 입력 오류",
      World(), BASE + ["a.example:99999"], "L4",
      ["주소·포트"], ["통신사", "경로 구간"])

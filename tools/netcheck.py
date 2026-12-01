@@ -37,7 +37,7 @@ from dataclasses import dataclass, field, asdict
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import urljoin, urlsplit
 
-VERSION = "3.0"
+VERSION = "3.1"
 IS_MAC = platform.system() == "Darwin"
 IS_WIN = platform.system() == "Windows"
 
@@ -536,6 +536,9 @@ def tcp_series(host: str, port: int, timeout: float, tries: int,
             times.append(r.ms)
         else:
             last_fail = r
+            # 성공 없이 무응답이 2회 이어지면 이후 시도도 같은 결과이므로 중단 (타임아웃 대기 절약)
+            if ok == 0 and i >= 1 and r.status == TIMEOUT:
+                return TcpSeries(i + 1, ok, times, last_fail)
     return TcpSeries(tries, ok, times, last_fail)
 
 
@@ -700,6 +703,10 @@ def normalize_host(h: str) -> tuple[str, str]:
         if lab.startswith("-") or lab.endswith("-"):
             return "", f"라벨이 하이픈으로 시작하거나 끝남: {lab}"
     return h, ""
+
+
+def is_loopback(ip: str) -> bool:
+    return ip.startswith("127.") or ip in ("::1", "0.0.0.0")
 
 
 def is_ip_literal(s: str) -> bool:
@@ -1217,6 +1224,30 @@ class TlsInfo:
     sni_blocked: bool = False
     serial: str = ""
     not_before: str = ""
+    cert_error: bool = False             # 인증서 검증 실패 (네트워크 오류와 구분)
+
+
+# SNI 차단 판정용 대조 이름 (예약 도메인). 대상 서버가 이 이름으로 핸드셰이크를 완료하는지만 본다.
+SNI_CONTROL = "example.com"
+
+
+def cert_problem(err: str) -> str:
+    """인증서 검증 오류 메시지 → 문제 종류."""
+    e = (err or "").lower()
+    for keys, kind in ((("expired",), "만료됨"),
+                       (("not yet valid",), "아직 유효하지 않음"),
+                       (("hostname mismatch", "doesn't match", "not valid for", "ip address mismatch"),
+                        "이름 불일치"),
+                       (("self-signed certificate in certificate chain",
+                         "self signed certificate in certificate chain"),
+                        "신뢰할 수 없는 루트 CA (사설 CA)"),
+                       (("self signed", "self-signed"), "자체 서명"),
+                       (("revoked",), "폐기됨"),
+                       (("unable to get local issuer", "unknown ca", "unable to get issuer",
+                         "untrusted", "unable to verify"), "신뢰할 수 없는 발급자 (사설 CA·체인 누락)")):
+        if any(k in e for k in keys):
+            return kind
+    return "검증 실패"
 
 
 # TLS 검사(가로채기) 제품의 발급자 이름. 미등록 CA 를 의심하는 대신 알려진 제품명을 찾는다.
@@ -1320,14 +1351,20 @@ def tls_probe(host: str, ip: str, port: int, timeout: float,
                 return info
         except ssl.SSLCertVerificationError as ex:
             info.error = str(ex.verify_message or ex)
-            plan = [(2, lax)]          # 검증 없이 재시도 (인증서 내용 확보용)
+            info.cert_error = True
+            # 검증 없이 재연결해 인증서 내용을 읽는다. 일부 서버는 직전 연결의 경고(alert) 직후
+            # 재연결을 끊으므로 짧게 쉬고 한 번 더 시도한다.
+            plan = [(2, lax), (3, lax)]
             continue
         except ProxyError as ex:
             info.error = f"프록시 거부: {ex}"
             return info
         except (ssl.SSLError, OSError) as ex:
-            if attempt == 2:           # 인증서 확보용 재시도 실패: 검증 실패 사유 유지
-                return info
+            if attempt >= 2:           # 인증서 확보용 재시도 실패: 검증 실패 사유 유지
+                if not plan:
+                    return info
+                time.sleep(0.5)
+                continue
             info.error = str(ex) or type(ex).__name__
             continue
         finally:
@@ -1845,6 +1882,13 @@ class Target:
     os_override: bool = False   # OS 해석기 결과가 직접 질의와 다름 (hosts·분할 DNS)
     conn_ip: str = ""           # TCP 연결에 성공한 첫 IP (L4 이후 검사에 사용)
     scheme: str = ""            # URL 로 지정한 경우 http | https
+    local: bool = False         # 루프백 대상 (이 기기 자신)
+    tcp_ms: Optional[int] = None
+    tls_ok: Optional[bool] = None
+    tls_version: str = ""
+    tls_note: str = ""          # TLS 문제 요약 (만료됨·이름 불일치 등)
+    http_code: Optional[int] = None
+    http_ms: Optional[int] = None
 
     @property
     def ip(self) -> str:
@@ -1962,8 +2006,6 @@ class Netcheck:
         if iface in tuns:
             self.row(self.st.WN, "VPN", f"기본 경로가 터널({iface}) — 이후 검사는 모두 VPN 경유")
             self.rep.add(WARN, "L0", f"기본 경로가 VPN({iface}). VPN 을 끄고 재검사하면 구간 비교 가능.")
-        elif tuns:
-            self.row(self.st.IN, "터널", f"{' '.join(tuns)} (기본 경로는 아님)")
 
         if self.a.ipv == 6 and not self.proxy and not local_ip_for("2001:4860:4860::8888"):
             self.row(self.st.NG, "IPv6", "로컬 IPv6 경로 없음 — -6 검사 불가")
@@ -2139,7 +2181,15 @@ class Netcheck:
         self.sect("L3 · DNS — 이름 해석")
         if is_ip_literal(t.host):
             t.ips = [t.host]
-            self.row(self.st.IN, "생략", f"{t.host} — IP 주소, 이름 해석 불필요")
+            t.local = is_loopback(t.host)
+            self.row(self.st.IN, "생략", f"{t.host} — IP 주소, 이름 해석 불필요"
+                     + (" (이 기기 자신)" if t.local else ""))
+            return True
+        if t.host == "localhost" or t.host.endswith(".localhost"):
+            # 이 기기 자신 — DNS 검사 대상이 아님
+            t.local = True
+            t.ips = [x for x in os_resolve(t.host) if is_loopback(x)] or ["127.0.0.1"]
+            self.row(self.st.IN, "로컬", f"{t.host} → {' '.join(t.ips)} (이 기기 자신)")
             return True
 
         want6 = (self.a.ipv == 6)
@@ -2234,21 +2284,29 @@ class Netcheck:
     def _judge_dns(self, t: Target, addrs: list[str], sys_a: DnsAnswer,
                    p1: DnsAnswer, p2: DnsAnswer, truth: Optional[DnsAnswer]) -> bool:
         """해석 결과 판정: 싱크홀·조작·존재하지 않는 이름 구분."""
-        if addrs and is_sinkhole(addrs[0]):
+        sinkhole = bool(addrs and is_sinkhole(addrs[0]))
+        if sinkhole:
             t.dns_suspect = True
             self.row(self.st.NG, "판정", f"싱크홀 — {addrs[0]} 로 응답 (DNS 차단)")
             src = ("hosts 파일·로컬 해석 설정" if t.os_override
                    else "공유기·보안 SW·사내 DNS 정책")
-            self.rep.add(CRIT, "L3", f"{t.host} → {addrs[0]} (싱크홀). {src}에 의한 차단.",
-                         "hosts_block" if t.os_override else "")
+            real = f" 실제 주소(DoH): {' '.join(t.truth[:3])}." if t.truth else ""
+            self.rep.add(CRIT, "L3", f"{t.host} → {addrs[0]} (싱크홀). {src}에 의한 DNS 차단.{real}",
+                         "hosts_block" if t.os_override else "sinkhole")
         elif addrs and is_private(addrs[0]):
-            t.dns_suspect = True
-            self.row(self.st.WN, "판정", f"사설 IP({addrs[0]}) 로 응답 — 내부 DNS 또는 가로채기")
-            self.rep.add(WARN, "L3", f"{t.host} 가 사설 IP 로 해석됨. 사내망·공유기 DNS 사용 중.")
+            if t.truth and not (set(addrs) & set(t.truth)):
+                t.dns_suspect = True
+                self.row(self.st.WN, "판정", f"사설 IP({addrs[0]}) 로 응답 — 공용 DNS 는 {t.truth[0]}")
+                self.rep.add(WARN, "L3", f"{t.host} 가 사설 IP({addrs[0]})로 해석됨. "
+                                         f"공용 DNS 는 {t.truth[0]} — 사내 DNS 또는 가로채기.")
+            else:
+                self.row(self.st.IN, "판정", f"사설 IP({addrs[0]}) — 내부망 이름")
 
         # CDN·GSLB 는 질의 위치마다 다른 IP 를 주므로 IP 가 아니라 소유 AS 로 비교한다.
+        # 싱크홀은 이미 차단으로 판정했으므로 비교하지 않는다.
         hijack = False
-        if t.truth and addrs and not (set(addrs) & set(t.truth)):
+        if not sinkhole and t.truth and addrs and not (set(addrs) & set(t.truth)) \
+                and not is_private(addrs[0]):
             metas = cymru_bulk([addrs[0], t.truth[0]])
             a1 = metas.get(addrs[0], IpMeta(addrs[0])).asn
             a2 = metas.get(t.truth[0], IpMeta(t.truth[0])).asn
@@ -2273,54 +2331,50 @@ class Netcheck:
                 self.note(f"DoH   ={' '.join(t.truth)}")
                 self.rep.add(CRIT, "L3",
                              f"DNS 응답 조작. 시스템 {' '.join(addrs)}(AS{a1}), "
-                             f"DoH {' '.join(t.truth)}(AS{a2}).")
-        if hijack and p1.addrs and set(p1.addrs) == set(addrs):
-            self.row(self.st.NG, "투명 가로채기",
-                     "@1.1.1.1 질의도 같은 응답 — 53번 포트 가로채기")
-            self.rep.add(CRIT, "L3",
-                         "평문 DNS(53) 가 투명 프록시로 가로채짐. DNS 서버 변경으로는 해결 안 됨 — DoH/DoT 필요.")
+                             f"DoH {' '.join(t.truth)}(AS{a2}).", "hijack")
+        if (sinkhole or hijack) and p1.addrs and set(p1.addrs) == set(addrs) \
+                and not self.rep.has_code("dns53_intercept", target=t.key):
+            self.row(self.st.NG, "53번 가로채기", "@1.1.1.1 질의도 같은 응답")
+            self.rep.add(WARN, "L3",
+                         "평문 DNS(53) 가로채기 — 공용 DNS 로 질의해도 같은 응답. "
+                         "DNS 서버 변경으로 우회 불가 (DoH/DoT 필요).", "dns53_intercept")
 
         if addrs:
             t.ips = addrs
             return True
 
-        # 존재하지 않는 이름과 차단된 이름을 구분한다.
+        # 주소를 얻지 못함: 공용 DNS·DoH 응답으로 '이름 문제'와 '로컬 DNS 문제'를 가른다.
         public = (truth.addrs if truth else []) or p1.addrs or p2.addrs
-        if sys_a.rcode == "NXDOMAIN" and not public and truth is None:
-            self.row(self.st.NG, "결론", "존재하지 않는 이름 — 공용 DNS NXDOMAIN (DoH 확인 불가)")
+        pub_rcodes = [x.rcode for x in ((truth,) if truth else (p1, p2))]
+        why = {"NXDOMAIN": "존재하지 않는 이름으로 응답 (NXDOMAIN 주입)", "SERVFAIL": "SERVFAIL",
+               "REFUSED": "질의 거부", "TIMEOUT": "응답 없음"}.get(sys_a.rcode, "주소 없음으로 응답")
+        src = "DoH" if truth else "공용 DNS"
+        if public:
+            # 공용 DNS·DoH 는 주소를 주는데 시스템 DNS 만 실패 → 로컬 DNS 문제
+            self.row(self.st.NG, "결론", f"시스템 DNS 만 실패({why}) — {src} 는 {' '.join(public[:3])}")
+            block = "DNS 차단" if sys_a.rcode in ("NXDOMAIN", "NOERROR") else "로컬 DNS 서버 장애 또는 필터"
+            self.rep.add(CRIT, "L3",
+                         f"{t.host} 시스템 DNS 실패({why}). {src} 결과 {' '.join(public[:3])} — {block}.",
+                         "dns_local")
+        elif "NXDOMAIN" in pub_rcodes:
+            note = "" if truth else " (DoH 확인 불가, 공용 DNS 기준)"
+            self.row(self.st.NG, "결론", f"존재하지 않는 이름 — {src} NXDOMAIN{note}")
+            self.rep.add(CRIT, "L3b", f"{t.host} 이름 없음{note}. 오타·미등록·만료 확인 필요.", "nxdomain")
+        elif pub_rcodes and all(c == "NOERROR" for c in pub_rcodes):
+            self.row(self.st.NG, "결론", f"주소 레코드 없음 — {src} 도 NODATA")
             self.rep.add(CRIT, "L3b",
-                         f"{t.host} 이름 없음 (공용 DNS 기준, DoH 확인 불가). 오타·미등록·만료 확인 필요.")
-        elif sys_a.rcode == "NXDOMAIN" and truth is None and public:
-            self.row(self.st.NG, "결론", "시스템 DNS 만 NXDOMAIN — 공용 DNS 는 주소 응답 (NXDOMAIN 주입)")
-            self.rep.add(CRIT, "L3",
-                         f"{t.host} 를 시스템 DNS 만 NXDOMAIN 으로 응답. 공용 DNS 결과는 "
-                         f"{' '.join(public[:3])} — DNS 차단.")
-        elif sys_a.rcode == "SERVFAIL" and public:
-            self.row(self.st.NG, "결론", "시스템 DNS 만 SERVFAIL — 공용 DNS·DoH 는 정상 응답")
-            self.rep.add(CRIT, "L3",
-                         f"{t.host} 시스템 DNS 서버만 SERVFAIL. 공용 DNS 는 {' '.join(public[:3])} 응답 — "
-                         "로컬 DNS 서버 장애 또는 필터.")
-        elif sys_a.rcode == "NXDOMAIN" and (not truth or truth.rcode == "NXDOMAIN"):
-            self.row(self.st.NG, "결론", "존재하지 않는 이름 — 공용 DNS·DoH 모두 NXDOMAIN")
-            self.rep.add(CRIT, "L3b",
-                         f"{t.host} 이름 없음. 오타·미등록·만료 확인 필요.")
-        elif sys_a.rcode == "NXDOMAIN" and truth and truth.addrs:
-            self.row(self.st.NG, "결론", "시스템 DNS 만 NXDOMAIN — NXDOMAIN 주입 차단")
-            self.rep.add(CRIT, "L3",
-                         f"{t.host} 를 시스템 DNS 만 NXDOMAIN 으로 응답. DoH 결과는 "
-                         f"{' '.join(truth.addrs)} — DNS 차단.")
-        elif sys_a.rcode == "SERVFAIL":
+                         f"{t.host} 주소 레코드 없음(NODATA). {src} 응답 동일 — "
+                         "도메인의 DNS 레코드 설정 확인 필요.", "nodata")
+        elif pub_rcodes and all(c == "SERVFAIL" for c in pub_rcodes):
             self.row(self.st.NG, "결론", "SERVFAIL — 권위 서버 장애 또는 DNSSEC 검증 실패")
-            self.rep.add(CRIT, "L3b", f"{t.host} SERVFAIL. 도메인 측 DNS 장애 또는 DNSSEC 문제.")
-        elif (sys_a.rcode == "NOERROR" and truth is not None
-              and truth.rcode == "NOERROR" and not truth.addrs):
-            self.row(self.st.NG, "결론", "주소 레코드 없음 — 시스템 DNS·DoH 모두 NODATA")
-            self.rep.add(CRIT, "L3b",
-                         f"{t.host} 주소 레코드 없음(NODATA). 시스템 DNS·DoH 응답 동일 — "
-                         "도메인의 DNS 레코드 설정 확인 필요.")
+            self.rep.add(CRIT, "L3b", f"{t.host} SERVFAIL. 도메인 측 DNS 장애 또는 DNSSEC 문제.", "servfail")
+        elif sys_a.rcode == "TIMEOUT" and all(c == "TIMEOUT" for c in pub_rcodes):
+            self.row(self.st.NG, "결론", "DNS 응답 없음 — 시스템·공용 DNS 모두 응답 없음")
+            self.rep.add(CRIT, "L3", f"{t.host} DNS 응답 없음. DNS 서버(53)·DoH 모두 도달 불가.", "dns_down")
         else:
             self.row(self.st.NG, "결론", "이름 해석 실패 — 이후 단계 진행 불가")
-            self.rep.add(CRIT, "L3", f"{t.host} 이름 해석 실패({sys_a.rcode}).")
+            self.rep.add(CRIT, "L3", f"{t.host} 이름 해석 실패(시스템 {sys_a.rcode}, {src} "
+                                     f"{'/'.join(pub_rcodes) or '응답 없음'}).")
         t.ips = []
         return False
 
@@ -2377,10 +2431,10 @@ class Netcheck:
     def l4_tcp(self, t: Target) -> bool:
         self.sect(f"L4 · TCP {t.port} — 3-way handshake  ({self.a.repeat}회)")
 
-        # 싱크홀 주소는 로컬로 연결되므로 측정에서 제외한다.
+        # 싱크홀 주소는 로컬로 연결되므로 측정에서 제외한다 (루프백을 직접 지정한 경우는 측정).
         real = []
         for ip in t.ips:
-            if is_sinkhole(ip):
+            if is_sinkhole(ip) and not t.local:
                 self.row(self.st.NG, ip, "싱크홀 주소 — 측정 제외 (로컬로 연결됨)")
             else:
                 real.append(ip)
@@ -2390,7 +2444,7 @@ class Netcheck:
             return False
 
         # 인터넷에서 라우팅되지 않는 주소 확인 (원인: 경로가 아니라 주소).
-        metas = cymru_bulk(real)
+        metas = cymru_bulk([ip for ip in real if not is_private(ip)]) if not t.local else MetaSet()
         for ip in real:
             cls = ip_class(ip)
             if any(cls.startswith(k) for k in NOT_ROUTABLE):
@@ -2404,19 +2458,24 @@ class Netcheck:
                              f"{ip} BGP 미광고. 차단이 아니라 도달 경로 자체가 없음.", "bad_addr")
 
         any_ok = False
-        fails: list[tuple[str, str]] = []      # (메시지, 코드) — 다른 IP 성공 여부에 따라 등급 결정
+        fails: list[tuple[str, str, str, str]] = []   # (IP, 표시 이름, 상태, 상세)
         # 이름 해석을 프록시가 하는 경우(http·socks5h) 프록시에는 호스트명으로 연결 요청 — 1회만
         by_name = self._by_name(t)
-        for ip in (real[:1] if by_name else real):
-            self.ck()
-            s = tcp_series(t.host if by_name else ip, t.port, self.a.timeout, self.a.repeat,
-                           self.a.interval, self.proxy, abort=self.abort_check)
+        todo = real[:1] if by_name else real
+        self.ck()
+        # 서버 IP 는 동시에 측정한다 (무응답 IP 가 여럿이면 타임아웃이 누적되므로)
+        series = list(self.pool.map(
+            lambda ip: tcp_series(t.host if by_name else ip, t.port, self.a.timeout, self.a.repeat,
+                                  self.a.interval, self.proxy, abort=self.abort_check), todo))
+        for ip, s in zip(todo, series):
             owner = metas.get(ip)
             tag = f"AS{owner.asn} {owner.short_name}" if owner and owner.routed else ip_class(ip)
             if s.ok:
                 any_ok = True
                 t.conn_ip = t.conn_ip or ip
                 lo, av, hi = s.stats()
+                if t.tcp_ms is None:
+                    t.tcp_ms = av
                 if s.flaky:
                     self.row(self.st.WN, ip, f"{s.ok}/{s.tries} 성공 — 간헐적  {av}ms ({lo}–{hi})  {tag}")
                     self.rep.add(WARN, "L4",
@@ -2428,53 +2487,73 @@ class Netcheck:
                 self.row(self.st.NG, ip, f"0/{s.tries}  {WHY[s.status]}  {tag}")
                 where = (f"{t.host}({ip})" if t.host != ip
                          else (f"[{ip}]" if ":" in ip else ip))
-                if ":" in ip and not self.proxy and not local_ip_for(ip):
-                    fails.append((f"{where}:{t.port} 연결 불가 — 로컬 기기에 IPv6 경로 없음 "
-                                  "(IPv6 미지원 회선).", "no_local_v6", s.status))
-                    continue
-                via = " (프록시 경유)" if self.proxy and s.status != PROXY_DENY else ""
-                msg = {
-                    REFUSED: f"{where}:{t.port} RST 응답{via}. 포트 닫힘 또는 서비스 중지.",
-                    UNREACH: f"{where}:{t.port} 경로 없음{via}. 라우팅 문제.",
-                    RESET: f"{where}:{t.port} 연결 직후 RST 로 끊김. 검열·IPS 장비 동작 패턴.",
-                    PROXY_DENY: f"프록시가 {where}:{t.port} 연결 거부: {s.detail}",
-                    LOCAL: f"{where}:{t.port} 연결이 이 기기에서 차단됨({s.detail}). 로컬 방화벽·보안 SW.",
-                }.get(s.status,
-                      f"{where}:{t.port} 무응답(패킷 드롭){via}. 방화벽 DROP·널 라우팅·경로 단절.")
-                code = {REFUSED: "tcp_rst", LOCAL: "local_block"}.get(s.status, "tcp_fail")
-                fails.append((msg, code, s.status))
+                fails.append((ip, where, s.status, s.detail))
+
         plain_http = t.scheme == "http" or (not t.scheme and t.port in (80, 8080, 8000))
         if (not any_ok and fails and self.proxy and self.proxy.scheme == "http" and plain_http
-                and all(st == PROXY_DENY for _m, _c, st in fails)):
+                and all(st == PROXY_DENY for _i, _w, st, _d in fails)):
             # 평문 HTTP 는 프록시 GET 으로 동작하므로 CONNECT 거부만으로 실패 판정하지 않음
             self.row(self.st.WN, "프록시", f"{t.port} 번 CONNECT 거부 — 일반 HTTP 요청(GET)으로 확인")
             self.rep.add(INFO, "L4", f"프록시가 {t.port} 번 CONNECT 를 거부 (평문 HTTP 는 GET 요청으로 확인).")
             return True
-        for msg, code, _st in fails:
-            if any_ok:
-                # 다른 IP 로는 연결됨 — 앱은 다른 IP 로 재시도하므로 경고로 기록
-                self.rep.add(WARN, "L4", f"일부 서버 IP 실패: {msg}")
-            else:
-                self.rep.add(CRIT, "L4", msg, code)
 
-        # 다른 포트를 확인해 호스트 중지와 포트 단위 차단을 구분한다.
-        if not any_ok:
+        # 전부 실패: 같은 호스트의 다른 포트를 확인해 호스트 중지와 포트 단위 차단을 구분한다.
+        alive: list[str] = []
+        # RST 는 호스트가 응답한 것이므로 무응답(TIMEOUT)일 때만 확인한다.
+        if not any_ok and not t.local and any(st == TIMEOUT for _i, _w, st, _d in fails):
             alt = {443: [80, 22], 80: [443, 22]}.get(t.port, [443, 80])
             if self.a.mode == "full":
                 alt += [53, 8080, 8443]
             for p in alt:
                 r = tcp_probe(real[0], p, self.a.timeout, self.proxy)
                 if r.ok:
-                    self.row(self.st.WN, f"  ↳ :{p}", "열림 — 호스트 동작 중, 대상 포트만 차단")
-                    self.rep.add(INFO, "L4",
-                                 f"{real[0]}:{p} 연결됨 — 호스트 동작 중, "
-                                 f"{t.port} 번만 차단.", "host_alive")
+                    self.row(self.st.WN, f"  ↳ :{p}", "열림 — 호스트 동작 중")
+                    alive.append(f"{p}(열림)")
                 elif r.status == REFUSED:
                     self.row(self.st.IN, f"  ↳ :{p}", "RST — 호스트 응답")
-                    self.rep.add(INFO, "L4", f"{real[0]}:{p} RST 응답 — 호스트 동작 중.",
-                                 "host_alive")
+                    alive.append(f"{p}(RST)")
                 else:
                     self.row(self.st.IN, f"  ↳ :{p}", WHY[r.status])
+            if alive:
+                self.rep.add(INFO, "L4", f"{real[0]} 의 다른 포트 응답: {', '.join(alive)} — 호스트 동작 중.",
+                             "host_alive")
+
+        crit_msgs: list[tuple[str, str, str]] = []      # (상태, 메시지, 코드)
+        for ip, where, status, detail in fails:
+            via = " (프록시 경유)" if self.proxy and status != PROXY_DENY else ""
+            if ":" in ip and not self.proxy and not local_ip_for(ip):
+                msg, code = (f"{where}:{t.port} 연결 불가 — 로컬 기기에 IPv6 경로 없음 (IPv6 미지원 회선).",
+                             "no_local_v6")
+            elif status == REFUSED and t.local:
+                msg, code = (f"{where}:{t.port} 연결 거부(RST) — 이 기기에서 {t.port} 번 포트로 "
+                             "실행 중인 서비스 없음.", "local_svc")
+            elif status == TIMEOUT and alive and ip == real[0]:
+                msg, code = (f"{where}:{t.port} 무응답 — 같은 호스트의 다른 포트는 응답하므로 "
+                             f"{t.port} 번만 차단(방화벽 DROP).", "tcp_fail")
+            else:
+                msg = {
+                    REFUSED: f"{where}:{t.port} 연결 거부(RST){via}. 포트 닫힘 또는 서비스 중지.",
+                    UNREACH: f"{where}:{t.port} 경로 없음{via}. 라우팅 문제.",
+                    RESET: f"{where}:{t.port} 연결 직후 RST 로 끊김. 검열·IPS 장비 동작 패턴.",
+                    PROXY_DENY: f"프록시가 {where}:{t.port} 연결 거부: {detail}",
+                    LOCAL: f"{where}:{t.port} 연결이 이 기기에서 차단됨({detail}). 로컬 방화벽·보안 SW.",
+                }.get(status, f"{where}:{t.port} 무응답(패킷 드롭){via}. 방화벽 DROP·널 라우팅·경로 단절 중 하나.")
+                code = {REFUSED: "tcp_rst", LOCAL: "local_block"}.get(status, "tcp_fail")
+            if any_ok:
+                # 다른 IP 로는 연결됨 — 앱은 다른 IP 로 재시도하므로 경고로 기록
+                self.rep.add(WARN, "L4", f"일부 서버 IP 실패: {msg}")
+            else:
+                crit_msgs.append((status, msg, code))
+        if crit_msgs:
+            # 모든 IP 가 실패: 대표 IP 한 건으로 보고하고 같은 결과의 다른 IP 는 개수만 붙인다
+            st0, msg0, code0 = crit_msgs[0]
+            same = sum(1 for st, _m, _c in crit_msgs[1:] if st == st0)
+            self.rep.add(CRIT, "L4", msg0 + (f" 다른 서버 IP {same}개도 같은 결과." if same else ""), code0)
+            for st, msg, code in crit_msgs[1:]:
+                if st != st0:
+                    self.rep.add(CRIT, "L4", msg, code)
+
+        if not any_ok and not t.local:
             if t.dns_suspect:
                 self.probe_truth(t)
             else:
@@ -2487,7 +2566,7 @@ class Netcheck:
 
     def _dual_stack(self, t: Target, v4_ok: bool) -> None:
         """IPv4·IPv6 를 각각 측정한다. 앱은 두 스택을 함께 시도하므로 한쪽 장애가 지연으로 나타난다."""
-        if self.a.ipv != 0:
+        if self.a.ipv != 0 or t.local:
             return
         if not t.ips6:
             self.row(self.st.IN, "IPv6", "AAAA 레코드 없음 — IPv4 전용 목적지")
@@ -2513,31 +2592,24 @@ class Netcheck:
                          "IPv6 연결 성공, IPv4 실패. IPv4 경로 문제 — IPv6 로 우회 가능.")
 
     def _link_shape(self, t: Target, ip: str, ok: bool) -> None:
-        """MSS 와 TCP 홉 거리 측정 (ICMP 불필요)."""
-        if not ok:
+        """협상된 MSS 확인 (ICMP 불필요). TCP 홉 거리는 경로 검사(L7)에서 측정."""
+        if not ok or self.proxy or t.local:
             return
-        if not self.proxy:
-            mss = tcp_mss(ip, t.port, self.a.timeout)
-            if mss:
-                t.mss = mss
-                local = self.rep.data.get("mtu") or 1500
-                if mss >= 1440:
-                    self.row(self.st.OK, "MSS", f"{mss} — 1500 MTU 경로")
-                elif mss >= 1300:
-                    self.row(self.st.WN, "MSS",
-                             f"{mss} — 경로 MTU 1500 미만 (터널·PPPoE·MSS clamping)")
-                    self.rep.add(INFO, "L4",
-                                 f"협상된 MSS {mss} (로컬 MTU {local}). "
-                                 "경로상 터널 또는 중간 장비의 MSS clamping — "
-                                 "큰 응답만 멈추는 증상과 관련될 수 있음.")
-                else:
-                    self.row(self.st.NG, "MSS", f"{mss} — 비정상적으로 작음")
-                    self.rep.add(WARN, "L4",
-                                 f"협상된 MSS {mss} — 매우 작음. 전송 효율 저하, "
-                                 "큰 응답 분할로 인한 문제 가능.")
-        t.ttl_dist = tcp_ttl_distance(ip, t.port, min(self.a.timeout, 2))
-        if t.ttl_dist:
-            self.row(self.st.IN, "TCP 거리", f"{t.ttl_dist}홉 (SYN TTL 측정)")
+        mss = tcp_mss(ip, t.port, self.a.timeout)
+        if not mss:
+            return
+        t.mss = mss
+        if mss >= 1440:
+            self.row(self.st.OK, "MSS", f"{mss} — 1500 MTU 경로")
+        elif mss >= 1200:
+            # 협상값은 양쪽 광고값 중 작은 값 — 서버 설정일 수 있어 경로 MTU 로 단정하지 않음
+            self.row(self.st.IN, "MSS",
+                     f"{mss} — 1500 MTU 기본값(1460)보다 작음. 서버 설정 또는 경로상 장비"
+                     "(터널·PPPoE·MSS clamping)가 지정")
+        else:
+            self.row(self.st.WN, "MSS", f"{mss} — 매우 작음")
+            self.rep.add(WARN, "L4",
+                         f"협상된 MSS {mss} — 매우 작음. 큰 응답 전송 효율 저하 가능.")
 
     def _by_name(self, t: Target) -> bool:
         """프록시가 이름 해석을 하므로 IP 대신 호스트명으로 연결해야 하는지."""
@@ -2568,12 +2640,13 @@ class Netcheck:
             else:
                 self.row(self.st.NG, "  ↳ DoH IP", f"{ip}:{t.port} {WHY[r.status]}")
         if ok:
-            self.rep.add(CRIT, "L3",
-                         f"DNS 만 차단됨. DoH IP({cands[0]}):{t.port} 연결 성공 — "
-                         "대상 서버는 정상.")
+            self.rep.add(INFO, "L3",
+                         f"실제 IP({cands[0]}):{t.port} 로는 연결됨 — 대상 서버 정상, DNS 만 차단.",
+                         "truth_ok")
             self.note("DNS 설정 변경 또는 hosts 등록으로 우회 가능")
         else:
-            self.rep.add(CRIT, "L3", "DNS 차단 + DoH IP 로도 연결 실패 — DNS 와 IP 이중 차단.")
+            self.rep.add(WARN, "L3", f"실제 IP({cands[0]}):{t.port} 로도 연결 실패 — DNS 와 IP 이중 차단 가능.",
+                         "truth_fail")
 
     def _reachable(self, t: Target, cands: list[str]) -> list[str]:
         """로컬에 경로가 없는 주소 체계(IPv6 등)는 비교 대상에서 제외한다."""
@@ -2670,7 +2743,7 @@ class Netcheck:
 
         self.row(self.st.IN, "성격", ip_kind(meta))
         if len(t.ips) > 1:
-            self.row(self.st.IN, "서버 대수", f"{len(t.ips)}개 주소로 분산 — 일부 서버만 장애일 수 있음")
+            self.row(self.st.IN, "서버 주소", f"{len(t.ips)}개")
 
         if self.a.mode == "full":
             self.port_sweep(ip)
@@ -2702,42 +2775,84 @@ class Netcheck:
             return None
         self.sect("L5 · TLS — 인증서·협상")
         info = tls_probe(t.host, self._dest(t), t.port, self.a.timeout, self.proxy)
-        if not info.ok:
-            self.row(self.st.NG, "핸드셰이크", f"실패 — {trunc(info.error, 70)}")
-            self.rep.add(CRIT, "L5",
-                         f"{t.host}:{t.port} TLS 핸드셰이크 실패. TCP 연결은 성공했으므로 "
-                         "SNI 차단·중간자·TLS 버전 불일치 확인 필요.")
-            # SNI 없이 재시도. 성공하면 SNI 기반 차단.
-            bare = tls_probe(t.host, self._dest(t), t.port, self.a.timeout, self.proxy, sni=False)
-            if bare.ok:
-                self.row(self.st.NG, "SNI 차단", "SNI 없이는 핸드셰이크 성공 — 호스트명 기반 차단")
-                self.rep.add(CRIT, "L5",
-                             "SNI 기반 차단. 중간 장비가 ClientHello 의 호스트명으로 연결을 끊음.")
+        t.tls_ok = info.ok
+
+        if not info.ok and info.cert_error:
+            # 인증서 검증에서 실패 — 핸드셰이크 자체는 진행됨. 인증서 문제로 판정
+            kind = cert_problem(info.error)
+            self.row(self.st.NG, "인증서", f"{kind} — {trunc(info.error, 60)}")
+            self.rep.add(CRIT, "L5", f"{t.host} 인증서 문제: {kind} ({trunc(info.error, 60)}).", "cert")
+            t.tls_note = kind
             return info
 
+        if not info.ok:
+            self.row(self.st.NG, "핸드셰이크", f"실패 — {trunc(info.error, 70)}")
+            dest = self._dest(t)
+            # 일시 오류와 구분하기 위해 두 번 더 시도한다.
+            for n in (2, 3):
+                self.ck()
+                again = tls_probe(t.host, dest, t.port, self.a.timeout, self.proxy)
+                if again.ok:
+                    self.row(self.st.WN, "재시도", f"{n}번째 시도 성공 — 일시적 TLS 오류")
+                    self.rep.add(WARN, "L5", f"{t.host}:{t.port} TLS 핸드셰이크 간헐 실패 ({n}번째 시도 성공).")
+                    info = again
+                    break
+                if again.cert_error:
+                    kind = cert_problem(again.error)
+                    self.row(self.st.NG, "인증서", f"{kind} — {trunc(again.error, 60)}")
+                    self.rep.add(CRIT, "L5", f"{t.host} 인증서 문제: {kind} ({trunc(again.error, 60)}).", "cert")
+                    t.tls_note = kind
+                    return again
+            if not info.ok:
+                # SNI 차단: 같은 서버가 다른 이름(SNI)으로는 핸드셰이크를 완료하고 이 이름으로만 반복 실패
+                ctrl = tls_probe(SNI_CONTROL, dest, t.port, self.a.timeout, self.proxy)
+                ctrl_ok = ctrl.ok or ctrl.cert_error
+                self.row(self.st.IN, "다른 이름 대조",
+                         f"SNI={SNI_CONTROL} → " + ("핸드셰이크 완료" if ctrl_ok else f"실패 ({trunc(ctrl.error, 40)})"))
+                if ctrl_ok:
+                    self.row(self.st.NG, "SNI 차단 의심", f"{t.host} 로만 3회 실패, 다른 이름은 성공")
+                    self.rep.add(CRIT, "L5",
+                                 f"{t.host}:{t.port} SNI 기반 차단 의심 — 같은 서버에 다른 이름(SNI)으로는 "
+                                 f"핸드셰이크가 완료되고 {t.host} 로만 3회 실패. 다른 회선에서 같은 결과인지 확인 필요.",
+                                 "sni_block")
+                    t.tls_note = "SNI 차단 의심"
+                else:
+                    self.rep.add(CRIT, "L5",
+                                 f"{t.host}:{t.port} TLS 핸드셰이크 실패 ({trunc(info.error, 50)}). "
+                                 "TCP 는 연결됨 — 서버 TLS 설정 또는 중간 장비 확인.", "tls_fail")
+                    t.tls_note = "핸드셰이크 실패"
+                return info
+            t.tls_ok = True
+
+        t.tls_version = info.version
         self.row(self.st.OK, "핸드셰이크",
                  f"{info.version}  {info.cipher}" + (f"  ALPN={info.alpn}" if info.alpn else ""))
         if info.version in ("TLSv1", "TLSv1.1", "SSLv3"):
             self.row(self.st.WN, "버전", f"{info.version} — 지원 중단된 구형 프로토콜")
+            self.rep.add(WARN, "L5", f"{t.host} 가 구형 TLS({info.version}) 사용.")
+
+        # 인증서 문제는 한 건으로 모아 보고한다
+        problems: list[str] = []
+        left = info.days_left
         if info.verified:
             self.row(self.st.OK, "검증", "시스템 신뢰 저장소로 검증됨")
         elif is_ip_literal(t.host):
             # IP 로 접속하면 SNI 가 없어 서버가 기본 인증서를 주므로 검증 실패가 일반적
             self.row(self.st.IN, "검증", f"{trunc(info.error or '검증 실패', 50)} — IP 접속(SNI 없음)의 기본 인증서")
         else:
-            self.row(self.st.NG, "검증", trunc(info.error or "검증 실패", 70))
-            self.rep.add(CRIT, "L5", f"인증서 검증 실패: {trunc(info.error, 80)}")
+            kind = cert_problem(info.error)
+            self.row(self.st.NG, "검증", f"{kind} — {trunc(info.error, 60)}")
+            problems.append(kind)
         if info.not_after:
-            left = info.days_left
             state = ("만료됨" if left is not None and left < 0 else
                      f"{left}일 남음" if left is not None and left < 30 else "유효")
             self.row(self.mark(state == "유효" or "일 남음" in state,
                                warn="일 남음" in state), "유효기간",
                      f"{info.not_after}  ({state})")
-            if left is not None and left < 0:
-                self.rep.add(CRIT, "L5", f"{t.host} 인증서 만료됨 ({info.not_after}).")
-            elif left is not None and left < 14:
-                self.rep.add(WARN, "L5", f"{t.host} 인증서 {left}일 후 만료.")
+            if left is not None and left < 0 and "만료됨" not in problems:
+                problems.append("만료됨")
+            elif left is not None and 0 <= left < 14:
+                self.rep.add(WARN, "L5", f"{t.host} 인증서 {left}일 후 만료 ({info.not_after}).")
         if info.issuer:
             self.row(self.st.IN, "발급자", trunc(info.issuer, 66))
         if info.name_match is True:
@@ -2747,7 +2862,8 @@ class Netcheck:
                 self.row(self.st.IN, "이름 일치", f"{t.host} 미포함 — IP 로 접속했으므로 정상")
             else:
                 self.row(self.st.NG, "이름 일치", f"{t.host} 미포함 — 다른 서버 연결 또는 중간자")
-                self.rep.add(CRIT, "L5", f"인증서 이름이 {t.host} 와 불일치.")
+                if "이름 불일치" not in problems:
+                    problems.append("이름 불일치")
         if info.sans:
             extra = f" …({len(info.sans)}개)" if len(info.sans) > 6 else ""
             self.row(self.st.IN, "인증서 이름", trunc(" ".join(info.sans[:6]), 62) + extra)
@@ -2756,7 +2872,12 @@ class Netcheck:
             self.row(self.st.NG, "가로채기 장비", "발급자가 TLS 검사 제품 — 중간에서 복호화됨")
             self.rep.add(CRIT, "L5",
                          f"TLS 중간 복호화(발급자: {trunc(info.issuer, 60)}). "
-                         "방화벽·백신의 SSL 검사 기능.")
+                         "방화벽·백신의 SSL 검사 기능.", "mitm")
+            t.tls_note = "TLS 가로채기"
+        elif problems:
+            detail = f" — 만료일 {info.not_after}" if "만료됨" in problems and info.not_after else ""
+            self.rep.add(CRIT, "L5", f"{t.host} 인증서 문제: {', '.join(problems)}{detail}.", "cert")
+            t.tls_note = ", ".join(problems)
         return info
 
     # ══════════ L5b · 인증서 이력 (CT 로그) ══════════
@@ -2853,6 +2974,8 @@ class Netcheck:
             return
         if not t.ips:
             return
+        if scheme == "https" and (t.tls_ok is False or "L5" in self.rep.crit_layers(t.key)):
+            return                      # TLS·인증서 실패 시 HTTPS 요청도 같은 원인으로 실패하므로 생략
         self.sect("L6 · HTTP — 서버 응답")
         h = http_probe(t.host, self._dest(t), t.port, self.a.timeout, scheme,
                        self.proxy, path=t.path)
@@ -2888,16 +3011,18 @@ class Netcheck:
             self.row(self.st.IN, label, f"{max(val, 0):5d} ms{tail}")
         self.row(f"{self.st.B}{self.st.g('━')}{self.st.RST}", "합계", f"{h.t_total:5d} ms")
 
+        t.http_code, t.http_ms = h.code, h.t_total
         good = 200 <= h.code < 400
         self.row(self.mark(good, warn=(400 <= h.code < 500 and h.code not in (401, 403, 429))),
                  "응답", f"HTTP {h.code}  (HTTP/{h.version}, {h.size}B, "
                         f"이동 {len([c for c in h.chain if c.location])}회, 서버IP {t.ip})")
         if h.code in (401, 403):
-            self.rep.add(CRIT, "L6", f"HTTP {h.code} — 인증·권한 거부. 네트워크 정상, 키·토큰·허용목록 확인 필요.")
+            self.rep.add(CRIT, "L6", f"HTTP {h.code} — 인증·권한 거부. 네트워크 정상, 키·토큰·허용목록 확인 필요.",
+                         "http_auth")
         elif h.code == 429:
-            self.rep.add(CRIT, "L6", "HTTP 429 — 호출 한도 초과. 차단이 아닌 사용량 제한.")
+            self.rep.add(CRIT, "L6", "HTTP 429 — 호출 한도 초과. 차단이 아닌 사용량 제한.", "http_limit")
         elif h.code >= 500:
-            self.rep.add(CRIT, "L6", f"HTTP {h.code} — 서버 오류. 서버 측 문제.")
+            self.rep.add(CRIT, "L6", f"HTTP {h.code} — 서버 오류. 서버 측 문제.", "http_5xx")
 
         moves = [st for st in h.chain if st.location]
         if moves:
@@ -2918,11 +3043,10 @@ class Netcheck:
         if h.server:
             self.row(self.st.IN, "Server", trunc(h.server, 60))
         if h.proxy_hdrs:
-            self.row(self.st.IN, "중간 경유",
+            self.row(self.st.IN, "CDN·캐시 헤더",
                      trunc(" ".join(f"{k}={v}" for k, v in h.proxy_hdrs.items()), 68))
-            self.note("원본 서버가 아닌 캐시·프록시 응답일 수 있음")
-        if "h3" in h.alt_svc and not h.version.startswith("3"):
-            self.row(self.st.IN, "HTTP/3", f"서버가 h3 광고, 실제 연결은 HTTP/{h.version}")
+        if "h3" in h.alt_svc:
+            self.row(self.st.IN, "HTTP/3", "지원 (Alt-Svc 광고)")
 
         # 200 응답이라도 본문이 거절 안내인지 확인한다.
         peek = " ".join(h.body_head.split())
@@ -2965,6 +3089,8 @@ class Netcheck:
             (sch, host), r = ok[0]
             if host != main[1] and sch == main[0]:
                 hint = "www 유무에 따라 DNS·서버 설정이 다름 — 응답하는 주소 사용 또는 DNS 레코드 확인"
+            elif sch == "http" and main[0] == "https" and "L5" in self.rep.crit_layers(t.key):
+                hint = "HTTPS 는 인증서·TLS 문제로 실패 (L5), 평문 HTTP 는 응답"
             elif sch == "http" and main[0] == "https":
                 hint = "HTTPS(443) 미지원 또는 차단, HTTP(80) 는 응답"
             elif sch == "https" and main[0] == "http":
@@ -3034,6 +3160,11 @@ class Netcheck:
         if not hops:
             self._path_blocked(t, ip)
             return
+        if t.tcp_ok and t.ttl_dist is None and not self.proxy:
+            # 경로 거리와 비교해 중간 장비의 대리 응답 확인
+            t.ttl_dist = tcp_ttl_distance(ip, t.port, min(self.a.timeout, 2))
+            if t.ttl_dist:
+                self.row(self.st.IN, "TCP 거리", f"{t.ttl_dist}홉 (SYN TTL 측정)")
         if mode == "ICMP":
             self.note("UDP 응답 없음 — ICMP 로 전환")
 
@@ -3061,7 +3192,8 @@ class Netcheck:
     def _path_blocked(self, t: Target, ip: str) -> None:
         """traceroute 응답이 전혀 없을 때. TCP 로 홉 거리만 측정한다."""
         self.row(self.st.NG, "traceroute", "전 홉 무응답 — ICMP/UDP 차단된 네트워크")
-        d = t.ttl_dist or tcp_ttl_distance(ip, t.port, min(self.a.timeout, 2))
+        # 포트가 닫힌 대상은 연결이 성립하지 않아 거리 측정 불가 (시간만 소요)
+        d = t.ttl_dist or (tcp_ttl_distance(ip, t.port, min(self.a.timeout, 2)) if t.tcp_ok else None)
         if d:
             self.row(self.st.OK, "TCP 거리", f"{d}홉 (TCP SYN TTL 측정)")
             self.note("홉 주소는 알 수 없음. 거리 비교용")
@@ -3227,7 +3359,10 @@ class Netcheck:
         self.row(self.st.NG, "마지막 응답",
                  f"{last_n}홉 {last_ip}  [{owner_of(lm, last_ip)}]")
         self.row(self.st.IN, "목적지", f"{ip}  [{owner_of(dm, ip)}]")
-        if is_private(last_ip):
+        if self.rep.has_code("tcp_rst", "host_alive", target=t.key):
+            # TCP 단계에서 응답(RST·다른 포트)을 받았으므로 경로 중단으로 판정하지 않는다
+            self.note("TCP 응답을 받은 목적지 — traceroute 무응답은 ICMP·UDP 필터링")
+        elif is_private(last_ip):
             self.rep.add(CRIT, "L7",
                          f"마지막 응답 {last_n}홉({last_ip})이 사설 대역 — ISP 내부 구간에서 중단. "
                          "통신사 확인 필요.")
@@ -3238,7 +3373,8 @@ class Netcheck:
             self.rep.add(CRIT, "L7",
                          f"{last_ip}(AS{lm.asn}) 이후 중단. 이 홉과 목적지 "
                          f"AS({dm.asn}) 사이 구간 문제.")
-        self.note(f"{last_ip} 는 마지막 응답 홉 — 문제 구간은 그 다음 홉부터")
+        if not self.rep.has_code("tcp_rst", "host_alive", target=t.key):
+            self.note(f"{last_ip} 는 마지막 응답 홉 — 문제 구간은 그 다음 홉부터")
 
     # ══════════ L7b · 경로 비교 ══════════
     # 실패 목적지와 정상 대조군의 경로를 비교해 공통 구간과 분기 지점을 찾는다.
@@ -3348,8 +3484,9 @@ class Netcheck:
                 self.rep.add(WARN, "L9", "대조군 연결 실패, IP 직접 연결(L2)은 정상. 대조군 설정 확인 필요.")
             else:
                 self.rep.add(CRIT, "L9", "대조군 연결도 전부 실패. 목적지가 아닌 로컬 회선·기기 문제.")
-        elif up == tot:
-            self.rep.add(INFO, "L9", f"대조군 {up}/{tot} 정상 — 회선 정상.")
+        else:
+            self.row(self.st.OK if up == tot else self.st.WN, "판정",
+                     f"대조군 {up}/{tot} 연결 — 회선 정상")
 
     # 근본 원인 계층별 원인 구간 설명과 짧은 이름
     BLAME = {
@@ -3372,6 +3509,43 @@ class Netcheck:
            "L3b": "도메인", "L4": "경로 또는 목적지", "L4b": "경로 출처(RPKI)",
            "L7": "경로 또는 목적지", "L5": "TLS·인증서", "L5b": "TLS 가로채기",
            "L6": "목적지 애플리케이션", "L6b": "URL 변형", "L8": "경로 MTU"}
+    # 근본 원인 계층의 CRIT 코드별 원인 구간: (짧은 이름, 설명, 조치)
+    CODE_BLAME = {
+        "proxy_down": ("프록시 연결 불가", "프록시 연결 불가. 프록시 주소·포트·실행 상태 확인.", []),
+        "no_local_v6": ("로컬 IPv6 미지원", "로컬 회선·기기에 IPv6 경로 없음. 목적지 문제 아님.",
+                        ["-6 없이 검사하거나 IPv6 지원 회선에서 재검사"]),
+        "hosts_block": ("hosts 파일", "hosts 파일·로컬 해석 설정. 이 기기의 hosts 파일 또는 차단 소프트웨어 확인.",
+                        ["macOS·Linux: /etc/hosts, Windows: C:\\Windows\\System32\\drivers\\etc\\hosts"]),
+        "sinkhole": ("DNS 차단", "DNS 단계 차단. 공유기·보안 SW·사내 DNS 정책 확인.",
+                     ["DNS 서버를 바꿔 재검사 — 같은 결과면 53번 가로채기 (DoH/DoT 필요)"]),
+        "hijack": ("DNS 조작", "DNS 응답 조작. 공유기·보안 SW·통신사 DNS 확인.",
+                   ["DNS 서버를 바꿔 재검사 — 같은 결과면 투명 가로채기 (DoH/DoT 필요)"]),
+        "dns_local": ("로컬 DNS", "이 기기가 쓰는 DNS 서버(공유기·사내 DNS). 공용 DNS 는 정상 응답.",
+                      ["DNS 서버를 1.1.1.1 등으로 바꿔 재검사", "사내망이면 DNS 필터 정책 확인"]),
+        "local_svc": ("이 기기의 서비스", "이 기기에서 해당 포트의 서비스가 실행 중이지 않음. 네트워크 문제 아님.",
+                      ["서비스 실행 상태와 수신 포트 확인 (macOS·Linux: lsof -i :포트, Windows: netstat -ano)"]),
+        "dns_down": ("DNS 응답 없음", "DNS 서버 도달 불가. 로컬 네트워크·방화벽의 53번·DoH 차단 확인.", []),
+        "nxdomain": ("도메인 없음", "도메인 자체. 오타·미등록·만료 — 네트워크 문제 아님.",
+                     ["철자 확인, whois 로 등록 상태 확인"]),
+        "nodata": ("도메인 DNS 설정", "도메인의 DNS 레코드 설정. 네트워크 문제 아님.",
+                   ["도메인 관리자에게 A/AAAA 레코드 확인 요청"]),
+        "servfail": ("도메인 DNS 서버", "도메인의 권위 DNS 서버 장애 또는 DNSSEC 오류. 네트워크 문제 아님.",
+                     ["잠시 후 재검사, 계속되면 도메인 관리자에게 문의"]),
+        "cert": ("서버 인증서", "목적지 서버의 인증서. 네트워크 경로 문제 아님.",
+                 ["서버 관리자에게 인증서 갱신·체인·이름 확인 요청",
+                  "사내 서버라면 사설 CA 가 이 기기에 신뢰 등록됐는지 확인"]),
+        "mitm": ("TLS 가로채기", "이 기기·네트워크의 SSL 검사 장비·소프트웨어가 TLS 를 복호화.",
+                 ["백신·방화벽의 HTTPS 검사 기능 확인"]),
+        "sni_block": ("SNI 차단 의심", "경로상 장비가 TLS 호스트명(SNI)을 보고 연결을 끊음.",
+                      ["다른 회선(휴대폰 테더링)으로 재검사 — 연결되면 이 회선의 필터링"]),
+        "tls_fail": ("TLS 협상", "TCP 는 연결됨, TLS 협상 실패. 서버 TLS 설정 또는 중간 장비.",
+                     ["openssl s_client -connect 호스트:포트 -servername 호스트 로 확인"]),
+        "http_timeout": ("HTTP 응답 없음", "HTTP 응답 없음. TCP 연결은 성공 — 서버 미응답 또는 중간 장비의 HTTP 차단.",
+                         ["같은 URL 을 브라우저·curl 로 확인", "다른 회선에서 재검사 — 연결되면 경로상 장비의 차단"]),
+        "http_auth": ("인증·권한", "애플리케이션 인증·권한. 네트워크 정상.", ["API 키·토큰·허용 IP 확인"]),
+        "http_limit": ("요청 한도", "요청 한도 초과. 네트워크 정상.", ["요청 빈도 확인, Retry-After 이후 재시도"]),
+        "http_5xx": ("목적지 서버 오류", "목적지 서버 내부 오류. 네트워크 정상.", ["서버 관리자에게 문의"]),
+    }
     PATH_CODES = ("bad_addr", "no_local_v6", "local_block", "node_fail", "intercept",
                   "tcp_rst", "host_alive")
 
@@ -3413,10 +3587,19 @@ class Netcheck:
             warns = [f for f in self.rep.scope(name) if f.level == WARN]
             return ("문제 없음 — 경고 있음" if warns else "문제 없음 — 전 계층 통과")
         root = crit[0]
-        who = self.who(name)
         first = next(f.message for f in self.rep.scope(name)
                      if f.level == CRIT and f.layer == root)
-        return f"{root} · {who} — {trunc(first, 58)}"
+        return f"{root} · {self.who(name)} — {first}"
+
+    def _root_code(self, name: str) -> str:
+        """근본 원인 계층 CRIT 중 원인 구간 표에 있는 첫 코드."""
+        crit = self.rep.crit_layers(name)
+        if not crit:
+            return ""
+        for f in self.rep.scope(name):
+            if f.level == CRIT and f.layer == crit[0] and f.code in self.CODE_BLAME:
+                return f.code
+        return ""
 
     def errors_for(self, name: str) -> int:
         """그 대상(및 공통 검사)에서 예외로 중단된 계층 수."""
@@ -3427,15 +3610,10 @@ class Netcheck:
         crit = self.rep.crit_layers(name)
         if not crit:
             return ""
+        code = self._root_code(name)
+        if code:
+            return self.CODE_BLAME[code][0]
         root = crit[0]
-        if root == "L0" and self.rep.has_code("proxy_down", target=name):
-            return "프록시 연결 불가"
-        if root == "L0" and self.rep.has_code("no_local_v6", target=name):
-            return "로컬 IPv6 미지원"
-        if root == "L3" and self.rep.has_code("hosts_block", target=name):
-            return "hosts 파일"
-        if root == "L6" and self.rep.has_code("http_timeout", target=name):
-            return "HTTP 응답 없음"
         return self._path_owner(name)[0] if root in ("L4", "L7") else self.WHO.get(root, root)
 
     def _names(self, targets: list[Target]) -> list[str]:
@@ -3499,8 +3677,14 @@ class Netcheck:
             n = self.errors_for(name)
             if n:
                 return (f"치명적 실패 없음. {n}개 계층이 예외로 중단 — 진단 불완전.", [])
-            return ("치명적 실패 없음. 위 경고 사항만 확인.", [])
+            if any(f.level == WARN for f in self.rep.scope(name)):
+                return ("치명적 실패 없음. 경고 항목 확인.", [])
+            return ("치명적 실패 없음.", [])
         root = crits[0]
+        code = self._root_code(name)
+        if code:
+            _w, text, hints = self.CODE_BLAME[code]
+            return (text, list(hints))
         if root in ("L4", "L7"):
             _who, text, hint = self._path_owner(name)
             if hint:
@@ -3514,17 +3698,6 @@ class Netcheck:
                 hints.append("다른 회선(휴대폰 테더링)으로 재검사 — 연결되면 통신사 경로 문제,")
                 hints.append("연결 안 되면 목적지 네트워크 장애. 회선이 2개 이상이면 L2b 에서 자동 비교.")
             return (text, hints)
-        if root == "L0" and self.rep.has_code("proxy_down", target=name):
-            return ("프록시 연결 불가. 프록시 주소·포트·실행 상태 확인.", [])
-        if root == "L3" and self.rep.has_code("hosts_block", target=name):
-            return ("hosts 파일·로컬 해석 설정. 이 기기의 hosts 파일 또는 차단 소프트웨어 확인.",
-                    ["macOS·Linux: /etc/hosts, Windows: C:\\Windows\\System32\\drivers\\etc\\hosts"])
-        if root == "L0" and self.rep.has_code("no_local_v6", target=name):
-            return ("로컬 회선·기기에 IPv6 경로 없음. 목적지 문제 아님.",
-                    ["-6 없이 검사하거나 IPv6 지원 회선에서 재검사"])
-        if root == "L6" and self.rep.has_code("http_timeout", target=name):
-            return ("HTTP 응답 없음. TCP 연결은 성공 — 서버 미응답 또는 중간 장비의 HTTP 차단.",
-                    ["같은 URL 을 브라우저·curl 로 확인", "다른 회선에서 재검사 — 연결되면 경로상 장비의 차단"])
         hints = {"L3b": ["철자 확인, whois 로 등록 상태 확인"],
                  "L2c": ["프록시 거부 사유를 관리자에게 전달"]}.get(root, [])
         return (self.BLAME.get(root, "확인 필요"), hints)
@@ -4016,14 +4189,26 @@ def watch_loop(a: argparse.Namespace) -> int:
     try:
         while True:
             n += 1
-            # 2회차부터는 출력을 버퍼에만 담고 결론이 바뀐 경우에 출력한다.
+            # 출력은 버퍼에 담고 1회차와 결론이 바뀐 회차만 표시한다 (기본: 요약, -v: 전체).
             buf = io.StringIO()
-            out = buf if prev_key is not None else Tee(sys.stdout, buf)
-            with contextlib.redirect_stdout(out):
-                nc, targets = run_diagnosis(a)
-                nc.verdict(targets)
-                nc.pool.shutdown(wait=False)
+            prog = Progress(a)
+            try:
+                with contextlib.redirect_stdout(buf):
+                    nc, targets = run_diagnosis(a, sink=prog)
+                    nc.verdict(targets)
+                    nc.pool.shutdown(wait=False)
+            finally:
+                prog.clear()
             text = buf.getvalue()
+            if a.verbose:
+                shown = text
+            else:
+                cbuf = io.StringIO()
+                with contextlib.redirect_stdout(cbuf):
+                    print_compact(nc, targets, a)
+                shown = cbuf.getvalue()
+            if prev_key is None:
+                print(shown.rstrip())
             last = (nc, targets, text)
             snap = snapshot(nc, targets)
             hist.append(snap)
@@ -4035,14 +4220,14 @@ def watch_loop(a: argparse.Namespace) -> int:
             if prev_key is not None and snap.key() != prev_key:
                 print(f"\n{st.WNC}{'─' * 60}{st.RST}")
                 print(f"{st.B}[{stamp}] 결론 변경{st.RST} — {summary}\n")
-                print(text.rstrip())
+                print(shown.rstrip())
             elif prev_key is not None:
                 mark = st.OK if snap.rc == 0 else (st.NG if snap.rc == 1 else st.WN)
                 print(f"  {mark} [{stamp}] {n:3d}회  {summary}")
             else:
                 # 1회차는 전체 출력을 이미 표시함
                 print(f"\n  {st.DIM}[{stamp}] 1회 — 기준 결과. "
-                      f"이후에는 결론이 바뀔 때만 상세 출력{st.RST}")
+                      f"이후에는 결론이 바뀐 회차만 다시 출력{st.RST}")
             prev_key = snap.key()
             if a.count and n >= a.count:
                 break
@@ -4106,12 +4291,18 @@ EPILOG = """\
   L4  TCP(실패 유형 · IPv4/IPv6 · MSS · TCP 홉 거리)
   L4b 목적지 정보(소유자·abuse 연락처·RPKI)
   L5  TLS(인증서·SNI)       L5b 인증서 이력(CT 로그)
-  L6  HTTP(리다이렉트·중간 경유)  L6b URL 변형(https·http × www)
+  L6  HTTP(응답·리다이렉트·구간 시간)  L6b URL 변형(https·http × www)
   L7  경로(AS·손실·PTR·역방향)  L7b 정상 대조군과 경로 비교
   L8  PMTU                 L9  대조군
 
 결과 읽기
-  가장 얕은 계층의 실패를 근본 원인으로 판정한다. 결론은 마지막 [판정] 절에 출력.
+  가장 얕은 계층의 실패를 근본 원인으로 판정한다.
+  기본 출력은 대상별 결론(원인 계층·원인 구간·조치)만 표시. -v 는 계층별 측정 과정 전체.
+
+검사 범위
+  기본  L3b·L4b·L6b 는 실패가 있을 때만, L7 경로는 TCP 무응답일 때만 수행
+  -q    정밀 검사 생략 (L3·L4·L5·L6 만)
+  -f    정상이어도 정밀 검사 전부 + 포트 스캔·PMTU·CT
 
 프록시
   --proxy http://host:3128          HTTP 프록시 경유 검사
@@ -4126,17 +4317,13 @@ EPILOG = """\
   --report 파일  Markdown 보고서 저장 — 공인 IP, 마지막 응답 홉, 경로 표 포함
                  (--watch 와 함께 쓰면 마지막 회차 결과 + 반복 관측 요약)
 
-요약 출력
-  netcheck.py -b 대상          결론과 조치만 출력
-  URL 입력 시 해당 경로까지 HTTP 로 확인
-
 예시
-  netcheck.py https://apis.data.go.kr/openapi/service   # URL
-  netcheck.py -b apis.data.go.kr                        # 결론만
-  netcheck.py apis.data.go.kr
-  netcheck.py apis.data.go.kr www.weather.go.kr    # 여러 대상 비교
+  netcheck.py api.example.com                       # 대상별 결론
+  netcheck.py -v api.example.com                    # 계층별 상세
+  netcheck.py https://api.example.com/v1/status     # URL — 해당 경로까지 HTTP 확인
+  netcheck.py api.example.com www.example.org      # 여러 대상 비교
   netcheck.py --watch 60 --count 30 flaky.example  # 30분간 반복 관측
-  netcheck.py --report 장애.md apis.data.go.kr     # 보고서 저장
+  netcheck.py --report 장애.md api.example.com     # 보고서 저장 (계층별 상세 포함)
   netcheck.py --proxy http://proxy.corp:3128 api.example.com
 """
 
@@ -4155,8 +4342,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("-m", "--max-hop", type=int, default=20, help="traceroute 최대 홉 (20)")
     p.add_argument("-4", dest="ipv", action="store_const", const=4, help="IPv4 강제")
     p.add_argument("-6", dest="ipv", action="store_const", const=6, help="IPv6 강제")
-    p.add_argument("-q", "--quick", action="store_true", help="경로·목적지 정보·도메인 검사 생략")
-    p.add_argument("-f", "--full", action="store_true", help="전체 검사 (포트 스캔·PMTU·CT 포함)")
+    p.add_argument("-q", "--quick", action="store_true", help="정밀 검사(도메인·목적지 정보·URL 변형·경로) 생략")
+    p.add_argument("-f", "--full", action="store_true", help="전체 검사 — 정상이어도 정밀 검사 수행 (경로·포트 스캔·PMTU·CT 포함)")
     p.add_argument("--no-trace", action="store_true", help="traceroute 만 생략")
     p.add_argument("--baseline", default="1.1.1.1:443,8.8.8.8:443,www.google.com:443",
                    help="대조군 (쉼표 구분)")
@@ -4172,8 +4359,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--count", type=int, metavar="N", help="--watch 반복 횟수")
     p.add_argument("--report", metavar="파일",
                    help="Markdown 보고서 저장")
-    p.add_argument("-b", "--brief", action="store_true",
-                   help="결론과 조치만 출력")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="계층별 검사 과정 전체 출력 (기본: 대상별 결론 요약)")
+    p.add_argument("-b", "--brief", action="store_true", help=argparse.SUPPRESS)   # 이전 버전 호환 (기본 출력과 같음)
     p.add_argument("--json", action="store_true", help="JSON 출력")
     p.add_argument("--no-color", action="store_true", help="색 출력 끔")
     a = p.parse_args(argv)
@@ -4338,22 +4526,34 @@ def run_diagnosis(a: argparse.Namespace,
             t = Target(host, port, key)
             t.path, t.scheme = path, scheme
             targets.append(t)
+            # 정밀 검사(도메인 whois·목적지 정보·URL 변형·경로)는 실패가 있을 때만 수행한다.
+            # -f 는 항상, -q 는 수행하지 않음.
+            full = a.mode == "full"
             if not nc.safe("L3", nc.l3_dns, t, default=False):
+                nc.safe("L3b", nc.l3b_domain, t)
                 nc.safe("L6b", nc.l6b_variants, t)     # 이름이 실패해도 www 등 변형은 확인
                 continue
-            nc.safe("L3b", nc.l3b_domain, t)
+            if full:
+                nc.safe("L3b", nc.l3b_domain, t)
             nc.safe("L2b", nc.l2b_multipath, t)
             nc.safe("L2c", nc.l2c_proxy, t)
             if nc.safe("L4", nc.l4_tcp, t, default=False):
-                nc.safe("L4b", nc.l4b_identity, t)
                 tls = nc.safe("L5", nc.l5_tls, t)
                 nc.safe("L5b", nc.l5b_ct, t, tls)
                 nc.safe("L6", nc.l6_http, t)
-            else:
+            failed = bool(set(nc.rep.crit_layers(key)) & {"L4", "L5", "L6"})
+            if t.local:
+                continue                               # 이 기기 자신 — 경로·목적지 정보 불필요
+            if full or failed:
                 nc.safe("L4b", nc.l4b_identity, t)
-            nc.safe("L6b", nc.l6b_variants, t)
-            nc.safe("L7", nc.l7_path, t)
-            nc.safe("L7b", nc.l7b_diff, t)
+                nc.safe("L6b", nc.l6b_variants, t)
+            # 경로 측정은 TCP 무응답일 때만 의미가 있다. TLS·HTTP 실패, RST 수신, 다른 포트 응답,
+            # 주소 오류·로컬 차단은 경로 문제가 아니므로 생략한다.
+            no_path = nc.rep.has_code("tcp_rst", "host_alive", "bad_addr", "local_block",
+                                      "no_local_v6", "local_svc", target=key)
+            if full or (not t.tcp_ok and not no_path):
+                nc.safe("L7", nc.l7_path, t)
+                nc.safe("L7b", nc.l7b_diff, t)
             nc.safe("L8", nc.l8_pmtu, t)
         nc.rep.cur = ""
         return nc, targets
@@ -4382,8 +4582,11 @@ def to_payload(nc: "Netcheck", targets: list[Target],
             "key": t.key, "host": t.host, "port": t.port, "path": t.path,
             "root_layer": crit[0] if crit else None,
             "summary": nc.headline(t.key, t),
+            "status": target_status(nc, t.key, t)[1],
             "who": nc.who(t.key) or None,
             "cause": cause, "actions": actions,
+            "tcp_ms": t.tcp_ms, "tls_version": t.tls_version or None,
+            "http_code": t.http_code, "http_ms": t.http_ms, "local": t.local,
             "ips": t.ips, "ips6": t.ips6, "truth": t.truth,
             "tcp_ok": t.tcp_ok, "ipv6_ok": t.v6_ok,
             "mss": t.mss, "tcp_hops": t.ttl_dist,
@@ -4433,13 +4636,17 @@ def main(argv: list[str]) -> int:
     if a.watch:
         return watch_loop(a)
 
-    if a.brief and not a.json:
-        # 계층별 출력은 버퍼에 담고 결론만 출력한다.
+    if not a.verbose and not a.json:
+        # 기본 출력: 계층별 과정은 버퍼(보고서용)에 담고 대상별 결론만 출력한다.
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            nc, targets = run_diagnosis(a)
-            rc = nc.verdict(targets)
-        print_brief(nc, targets)
+        prog = Progress(a)
+        try:
+            with contextlib.redirect_stdout(buf):
+                nc, targets = run_diagnosis(a, sink=prog)
+                rc = nc.verdict(targets)
+        finally:
+            prog.clear()
+        print_compact(nc, targets, a)
         if a.report and write_report(a.report, nc, targets, a, buf.getvalue()):
             print(f"보고서 저장: {a.report}")
         nc.pool.shutdown(wait=False)
@@ -4465,26 +4672,114 @@ def main(argv: list[str]) -> int:
         nc.pool.shutdown(wait=False)
 
 
-def print_brief(nc: "Netcheck", targets: list[Target]) -> None:
-    """대상별 발견 사항·원인 구간·조치만 출력한다."""
+class Progress:
+    """기본 출력 모드에서 진행 중인 검사를 stderr 한 줄로 표시한다 (터미널일 때만)."""
+
+    def __init__(self, a: argparse.Namespace) -> None:
+        self.on = sys.stderr.isatty() and not a.json
+        self.key = ""
+        self.cols = max(20, shutil.get_terminal_size((80, 20)).columns - 1)
+
+    def __call__(self, kind: str, data: dict) -> None:
+        if not self.on:
+            return
+        if kind == "target":
+            self.key = data.get("key", "")
+        elif kind == "section":
+            where = f"{self.key} · " if self.key else ""
+            line = trunc(f"  검사 중 · {where}{data.get('title', '')}", self.cols)
+            sys.stderr.write("\r" + pad(line, self.cols))
+            sys.stderr.flush()
+
+    def clear(self) -> None:
+        if self.on:
+            sys.stderr.write("\r" + " " * self.cols + "\r")
+            sys.stderr.flush()
+
+
+def target_status(nc: "Netcheck", name: str, t: Optional[Target]) -> tuple[str, str]:
+    """대상 결론 한 줄. (상태: ok·warn·ng, 문구)"""
+    crit = nc.rep.crit_layers(name)
+    if crit:
+        return "ng", f"{crit[0]} · {nc.who(name)}"
+    if nc.errors_for(name):
+        return "warn", "일부 검사 중단 — 결과 불완전"
+    parts = []
+    if t is not None:
+        if t.tcp_ms is not None:
+            parts.append(f"TCP {t.tcp_ms}ms")
+        if t.tls_version:
+            parts.append(t.tls_version)
+        if t.http_code:
+            parts.append(f"HTTP {t.http_code}" + (f" ({t.http_ms}ms)" if t.http_ms is not None else ""))
+    warn = any(f.level == WARN for f in nc.rep.findings if f.target == name)
+    head = "정상 — 경고 있음" if warn else "정상"
+    return ("warn" if warn else "ok"), head + (f" — {' · '.join(parts)}" if parts else "")
+
+
+def print_compact(nc: "Netcheck", targets: list[Target], a: argparse.Namespace) -> None:
+    """기본 출력: 환경 한 줄 + 대상별 결론·원인·조치·기타 발견 사항."""
     st = nc.st
+    d = nc.rep.data
+    marks = {"ok": st.OK, "warn": st.WN, "ng": st.NG}
+    lv_mark = {CRIT: st.NG, WARN: st.WN, INFO: st.IN}
+    print(f"{st.B}netcheck v{VERSION}{st.RST}  {time.strftime('%Y-%m-%d %H:%M:%S')}  {a.mode}모드"
+          + (f"  프록시 {a.proxy_obj.label}" if a.proxy_obj else ""))
+
+    env = []
+    if d.get("gateway"):
+        env.append(f"게이트웨이 {d['gateway']}")
+    if d.get("public_ip"):
+        env.append(f"공인 IP {d['public_ip']}")
+    base = d.get("baseline", {})
+    if base.get("total"):
+        env.append(f"대조군 {base['up']}/{base['total']} 연결")
+    common = [f for f in nc.rep.findings if f.target == "" and f.level in (CRIT, WARN)]
+    print(f"{st.DIM}환경  {' · '.join(env) or '정보 없음'}{st.RST}")
+    for f in common:
+        print(f"  {lv_mark[f.level]} {f.layer} {f.message}")
+
     by = {t.key: t for t in targets}
-    names = nc._names(targets)
-    for name in names:
-        print(f"{st.B}{name}{st.RST}")
-        for f in nc.rep.scope(name):
-            if f.level in (CRIT, WARN):
-                print(f"  {st.NG if f.level == CRIT else st.WN} [{f.layer}] {f.message}")
-        text, hints = nc.blame_of(name)
-        print(f"\n  {st.g('→')} 원인 구간  {text}")
-        for h in hints:
-            print(f"      {h}")
-        print()
-    print(f"{st.B}요약{st.RST}")
-    for name in names:
-        mark = st.NG if nc.rep.crit_layers(name) else st.OK
-        label = f"{pad(trunc(name, 24), 25)} " if len(names) > 1 else ""
-        print(f"  {mark} {label}{nc.headline(name, by.get(name))}")
+    for name in nc._names(targets):
+        t = by.get(name)
+        state, head = target_status(nc, name, t)
+        shown = name
+        if t is not None and name == t.host:
+            shown = f"[{t.host}]:{t.port}" if ":" in t.host else f"{t.host}:{t.port}"
+        print(f"\n{marks[state]} {st.B}{shown}{st.RST}  {head}")
+
+        if t is not None and t.ips and (t.local or not is_sinkhole(t.ips[0])):
+            ident = [t.conn_ip or t.ips[0]]
+            m = t.meta
+            if m is not None and m.routed:
+                ident.append(f"AS{m.asn} {m.short_name}")
+                kind = ip_kind(m)
+                if kind:
+                    ident.append(kind)
+            elif t.local:
+                ident.append("이 기기")
+            elif is_private(ident[0]):
+                ident.append(ip_class(ident[0]))
+            print(f"    {st.DIM}{' · '.join(ident)}{st.RST}")
+
+        mine = [f for f in nc.rep.findings if f.target == name]
+        crit = nc.rep.crit_layers(name)
+        first = None
+        if crit:
+            first = next((f for f in nc.rep.scope(name) if f.level == CRIT and f.layer == crit[0]), None)
+            if first is not None:
+                print(f"    {first.message}")
+            text, hints = nc.blame_of(name)
+            print(f"    {st.g('→')} 원인  {text}")
+            for h in hints:
+                print(f"      조치  {h}")
+        rest = [f for f in mine if f is not first
+                and (f.level in (CRIT, WARN) or (f.level == INFO and f.code))]
+        for lv in (CRIT, WARN, INFO):
+            for f in rest:
+                if f.level == lv:
+                    print(f"    {lv_mark[lv]} {f.layer} {f.message}")
+    print(f"\n{st.DIM}계층별 상세: -v · 보고서 저장: --report 파일{st.RST}")
 
 
 class Tee(io.TextIOBase):

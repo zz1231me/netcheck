@@ -363,6 +363,7 @@ table.grid tr.dead td{color:var(--t3)}
 .badge.wn{background:var(--wnbg);color:var(--wn)} .badge.run{border-color:var(--ac);color:var(--ac)}
 .badge.in{background:var(--inbg);color:var(--t2)}
 td .who{font-weight:600}
+td .msg{font-size:13px;margin-top:2px}
 td .cause{color:var(--t2);font-size:12.5px;margin-top:2px}
 td ul.acts{margin:6px 0 0;padding:0;list-style:none;font-size:12.5px}
 td ul.acts li::before{content:"→ ";color:var(--ac);font-weight:700}
@@ -431,7 +432,7 @@ pre.out{font-family:var(--mono);font-size:12px;line-height:18px;white-space:pre-
 </style></head><body>
 <div class="app">
   <nav class="side" aria-label="탐색">
-    <div class="appname"><span class="logo"><i></i></span>netcheck <small>v3.0</small></div>
+    <div class="appname"><span class="logo"><i></i></span>netcheck <small>v__VERSION__</small></div>
     <div id="navList">
       <button class="nav on" id="nav-home" data-k="home">
         <svg class="i" viewBox="0 0 16 16"><path d="M5 3.5l7 4.5-7 4.5z"/></svg><span class="nm">진단</span></button>
@@ -451,9 +452,9 @@ pre.out{font-family:var(--mono);font-size:12px;line-height:18px;white-space:pre-
           <div><label for="t">대상 — 공백으로 구분 (호스트 · 호스트:포트 · URL)</label>
             <input id="t" type="text" placeholder="apis.data.go.kr www.weather.go.kr" autofocus autocomplete="off" spellcheck="false"></div>
           <div><label for="md">검사 범위</label><select id="md">
-            <option value="normal">기본 — 경로 포함</option>
-            <option value="quick">빠른 검사 — 경로 생략</option>
-            <option value="full">전체 — 포트·PMTU·CT</option></select></div>
+            <option value="normal">기본 — 실패 시 정밀 검사</option>
+            <option value="quick">빠른 검사 — 정밀 검사 생략</option>
+            <option value="full">전체 — 경로·포트·PMTU·CT</option></select></div>
           <button id="go" class="btn ac">실행</button>
           <button id="stop" class="btn" disabled>중지</button>
         </div>
@@ -712,9 +713,11 @@ function liveRow(u){
   const r=rowEl(u);
   const bad=Object.entries(u.layers).filter(([,s])=>s==="ng").map(([l])=>l);
   const last=Object.keys(u.layers).slice(-1)[0];
-  r.innerHTML=`<td>${bad.length?`<span class="badge ng">${esc(bad[0])} 실패 감지</span>`:`<span class="badge run">검사 중</span>`}</td>`+
+  const state=u.done?"완료 · 판정 대기":`${last?`${last} ${LN[last]||""}`:"대기"} 진행 중`;
+  r.innerHTML=`<td>${bad.length?`<span class="badge ng">${esc(bad[0])} 실패 감지</span>`:
+    `<span class="badge run">${u.done?"완료":"검사 중"}</span>`}</td>`+
     `<td class="mono">${esc(u.label)}</td>`+
-    `<td><span class="cause">${last?esc(`${last} ${LN[last]||""}`):"대기"} 진행 중</span></td>`;
+    `<td><span class="cause">${esc(state)}</span></td>`;
 }
 function finalRow(u,t,fs){
   const r=rowEl(u);
@@ -722,9 +725,11 @@ function finalRow(u,t,fs){
   const cls=t.root_layer?"ng":(warn.length?"wn":"ok");
   u.state=cls;
   const badge=t.root_layer?`${t.root_layer} ${LN[t.root_layer]||""}`:(warn.length?`경고 ${warn.length}`:"정상");
-  const who=t.root_layer?(t.who||t.root_layer):(warn.length?"문제 없음 — 경고 있음":"문제 없음 — 전 계층 통과");
+  const who=t.root_layer?(t.who||t.root_layer):(t.status||(warn.length?"정상 — 경고 있음":"정상"));
+  const first=t.root_layer?crit.find(x=>x.layer===t.root_layer):null;
   let h=`<td><span class="badge ${cls}">${esc(badge)}</span></td><td class="mono">${esc(u.label)}</td>`+
     `<td><div class="who">${esc(who)}</div>`;
+  if(first)h+=`<div class="msg">${esc(first.message)}</div>`;
   if(t.root_layer&&t.cause)h+=`<div class="cause">${esc(t.cause)}</div>`;
   if(t.root_layer&&(t.actions||[]).length)h+=`<ul class="acts">${t.actions.map(a=>`<li>${esc(a)}</li>`).join("")}</ul>`;
   h+=`</td>`;
@@ -840,7 +845,8 @@ function start(){
   es.addEventListener("ev",ev=>{
     const d=JSON.parse(ev.data);
     if(d.t==="target"){
-      settle(cur); const e=units.get(ENV); if(e){e.state="ok";setDot(e)}
+      settle(cur); if(cur&&cur.key!==ENV){cur.done=true;if(cur.row)liveRow(cur)}
+      const e=units.get(ENV); if(e){e.state="ok";setDot(e)}
       const key=d.key||d.host;
       const label=(key!==d.host||!d.port)?key:(String(d.host).includes(":")?`[${d.host}]:${d.port}`:`${d.host}:${d.port}`);
       cur=unit(tk(key),label); curSec=null; inVerdict=false;
@@ -1030,7 +1036,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(403, "토큰 필요. 터미널에 출력된 주소로 접속.".encode(),
                            "text/plain; charset=utf-8")
                 return
-            self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, PAGE.replace("__VERSION__", NC.VERSION).encode("utf-8"),
+                       "text/html; charset=utf-8")
             return
         if u.path == "/stop":
             if not self._auth(qs):

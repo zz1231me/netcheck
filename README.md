@@ -4,14 +4,22 @@
 
 - 로컬 환경부터 DNS·TCP·TLS·HTTP·경로까지 계층마다 독립된 방법으로 검사하고 정상 대조군과 비교
 - **가장 얕은 계층의 치명적 실패**를 근본 원인으로 판정, 대상별로 분리
-- CLI · 브라우저 GUI · 데스크톱 앱 (macOS · Linux · Windows)
+- 정밀 검사(도메인·목적지 정보·URL 변형·경로)는 실패가 있을 때만 수행 — 정상 대상은 수 초
+- CLI · 브라우저 GUI · 데스크톱 앱 (macOS 에서 검증, Windows · Linux 는 실행 미검증)
 - 진단 엔진은 Python 표준 라이브러리만 사용 (Python 3.8+)
 
 ```
-요약
-  ✘ 1.1.1.1                   L4 · 목적지 포트 정책 — 1.1.1.1:81 무응답(패킷 드롭). …
-  ✘ nonexist.example.com      L3b · 도메인 — 주소 레코드 없음(NODATA). …
-  ✔ www.weather.go.kr         문제 없음 — 전 계층 통과
+✔ www.example.org:443  정상 — TCP 34ms · TLSv1.3 · HTTP 200 (186ms)
+    93.184.215.14 · AS64500 Example CDN · CDN
+
+✘ expired.example.net:443  L5 · 서버 인증서
+    expired.example.net 인증서 문제: 만료됨 (certificate has expired).
+    → 원인  목적지 서버의 인증서. 네트워크 경로 문제 아님.
+      조치  서버 관리자에게 인증서 갱신·체인·이름 확인 요청
+
+✘ api.example.com:81  L4 · 목적지 포트 정책
+    api.example.com(198.51.100.20):81 무응답 — 같은 호스트의 다른 포트는 응답하므로 81 번만 차단(방화벽 DROP).
+    → 원인  목적지 서버의 포트 정책. 경로는 정상, 해당 포트만 차단.
 ```
 
 ---
@@ -72,8 +80,9 @@ cd netcheck
 **CLI**
 
 ```bash
-python3 tools/netcheck.py www.example.com                 # 진단
-python3 tools/netcheck.py -b api.example.com www.example.org   # 결론만, 여러 대상 비교
+python3 tools/netcheck.py www.example.com                 # 진단 — 대상별 결론
+python3 tools/netcheck.py -v www.example.com              # 계층별 측정 과정 전체
+python3 tools/netcheck.py api.example.com www.example.org # 여러 대상 비교
 python3 tools/netcheck.py https://api.example.com/v1?x=1  # URL 그대로
 python3 tools/netcheck.py --report report.md api.example.com   # 보고서 저장
 ```
